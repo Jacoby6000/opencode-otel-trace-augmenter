@@ -61,10 +61,11 @@ export default Plugin.define({
       let estimate: ReturnType<typeof estimateContext> | undefined
       while (span?._tag === "Span") {
         if (shell && span.sampled && span.name === "Tool.execute" && span.attributes.get("gen_ai.tool.call.id") === shell.id) {
-          for (const [index, name] of shellStatements(shell.input).entries()) {
+          for (const [index, statement] of shellStatements(shell.input).entries()) {
             span.event("opencode.shell.statement", span.status.startTime, {
-              "opencode.shell.command": name,
+              "opencode.shell.command": statement.name,
               "opencode.shell.index": index + 1,
+              "opencode.shell.estimated_tokens.command": statement.commandTokens,
             })
           }
           shell = undefined

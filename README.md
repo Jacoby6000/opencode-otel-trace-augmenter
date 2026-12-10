@@ -43,4 +43,6 @@ Each shell `Tool.execute` span records one `opencode.shell.statement` event per 
 
 In Tempo, find matching spans with `{ event:name = "opencode.shell.statement" && event.opencode.shell.command = "git" }`. Count events rather than matching spans to include repeated commands.
 
+Each event's `opencode.shell.estimated_tokens.command` counts the `o200k_base` tokens in that statement's command text. Commands with the same binary get separate measurements by index. This excludes separators, setup statements, tool argument framing, and output. It is a separate measurement, not an addition to the request's `tool_calls` estimate. If parsing fails, one `shell` event counts the whole script.
+
 Verified with OpenCode 2.4.6 and HTTP model calls. The plugin relies on native span names; check captured spans after upgrading OpenCode.

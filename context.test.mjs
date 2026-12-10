@@ -4,10 +4,13 @@ import { estimateContext, shellStatements } from "./context.ts"
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
 test("shell statement events keep duplicate commands and ignore nested separators", () => {
-  assert.deepEqual(shellStatements({ command: "set -e; git add .; git commit -m 'one; two'; rev=$(git rev-parse HEAD); echo \"$rev\" | head;" }),
-    ["git", "git", "git", "echo"])
-  assert.deepEqual(shellStatements({ command: "cd /tmp; export A=1; A=\"$HOME\"; cat <<'EOF'\na;b\nEOF\npwd" }), ["cat", "pwd"])
-  assert.deepEqual(shellStatements({ command: "echo 'unterminated" }), ["shell"])
+  const parts = ["git add .", "git commit -m '🌲; two'", "rev=$(git rev-parse HEAD)", 'echo "$rev" | head']
+  const expectedNames = ["git", "git", "git", "echo"]
+  assert.deepEqual(shellStatements({ command: `set -e; ${parts.join("; ")};` }),
+    parts.map((part, i) => ({ name: expectedNames[i], commandTokens: encode(part).length })))
+  assert.deepEqual(shellStatements({ command: "cd /tmp; export A=1; A=\"$HOME\"; cat <<'EOF'\na;b\nEOF\npwd" }).map(s => s.name), ["cat", "pwd"])
+  const malformed = "echo 'unterminated"
+  assert.deepEqual(shellStatements({ command: malformed }), [{ name: "shell", commandTokens: encode(malformed).length }])
 })
 
 test("skip shell configuration before attributing the command", () => {

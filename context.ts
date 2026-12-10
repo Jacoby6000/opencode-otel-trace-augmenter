@@ -102,13 +102,15 @@ function shellBucket(command: unknown, depth = 0): string {
   return `shell.${name}`
 }
 
-export function shellStatements(input: unknown): string[] {
+export function shellStatements(input: unknown): { name: string; commandTokens: number }[] {
   if (!record(input) || typeof input.command !== "string") return []
   const source = input.command
-  const names: string[] = []
+  const statements: { name: string; commandTokens: number }[] = []
   try {
     for (const { command, pos, end } of parse(source).ast.body) {
       if (command.type === "DeclClause") continue
+      let text = source.slice(pos.offset, end.offset)
+      let bucket = shellBucket(text)
       if (command.type === "SimpleCommand") {
         const first = command.words?.[0]?.parts[0]
         if (first?.type === "Literal" && command.words?.[0].parts.length === 1 && setupCommands.has(first.value)) continue
@@ -118,19 +120,22 @@ export function shellStatements(input: unknown): string[] {
           const sub = parts.length === 1 && parts[0].type === "CmdSubst" ? parts[0] : undefined
           const nested = sub?.stmts.length === 1 ? sub.stmts[0].command : undefined
           const word = nested?.type === "SimpleCommand" ? nested.words?.[0] : undefined
-          if (word?.parts.length === 1 && word.parts[0].type === "Literal") {
-            names.push(shellBucket(word.parts[0].value).replace(/^shell\./, ""))
-          }
-          continue
+          if (word?.parts.length !== 1 || word.parts[0].type !== "Literal") continue
+          bucket = shellBucket(word.parts[0].value)
+        }
+        // A heredoc body can follow another statement on the same command line.
+        for (const redirect of command.redirects ?? []) {
+          const body = redirect.heredoc
+          if (body && body.pos.offset >= end.offset) text += "\n" + source.slice(body.pos.offset, body.end.offset)
         }
       }
-      names.push(shellBucket(source.slice(pos.offset, end.offset)).replace(/^shell\./, ""))
+      statements.push({ name: bucket.replace(/^shell\./, ""), commandTokens: tokens(text) })
     }
   } catch {
     // Unsupported dialect or incomplete input must not interfere with execution.
-    return ["shell"]
+    return [{ name: "shell", commandTokens: tokens(source) }]
   }
-  return names
+  return statements
 }
 
 function mediaTokens(mime: string, base64Length: number) {
