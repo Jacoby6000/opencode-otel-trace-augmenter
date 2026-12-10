@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Exit, Option, type Tracer } from "effect"
 import { projectAttributes } from "./git.ts"
-import { estimateContext, shellStatements } from "./context.ts"
+import { estimateContext } from "./context.ts"
 
 // Only annotate session operations, never an enclosing server/request span that
 // might be shared by unrelated work. OpenCode 2.4.x puts usage on the attempt.
@@ -53,23 +53,13 @@ export default Plugin.define({
         span = Option.getOrUndefined(span.parent)
       }
     }))
-    const augment = (names: Set<string>, sessionID?: SessionID, shell?: { id: string; input: unknown }) => Effect.gen(function* () {
+    const augment = (names: Set<string>, sessionID?: SessionID) => Effect.gen(function* () {
       const current = yield* Effect.option(Effect.currentSpan)
       let span: Tracer.AnySpan | undefined = Option.getOrUndefined(current)
       const targets: Tracer.Span[] = []
       let inherited: Record<string, string> | undefined
       let estimate: ReturnType<typeof estimateContext> | undefined
       while (span?._tag === "Span") {
-        if (shell && span.sampled && span.name === "Tool.execute" && span.attributes.get("gen_ai.tool.call.id") === shell.id) {
-          for (const [index, statement] of shellStatements(shell.input).entries()) {
-            span.event("opencode.shell.statement.submitted", span.status.startTime, {
-              "opencode.shell.command": statement.name,
-              "opencode.shell.index": index + 1,
-              "opencode.shell.estimated_tokens.command": statement.commandTokens,
-            })
-          }
-          shell = undefined
-        }
         if (span.sampled && names.has(span.name) && !snapshots.has(span)) targets.push(span)
         // Attribute tools to the model step that requested them, even if a tool checks out another commit.
         if (span.name === "SessionStep.attempt") inherited = snapshots.get(span)
@@ -112,7 +102,6 @@ export default Plugin.define({
     yield* ctx.session.hook("http.request", (event) => augment(modelSpans, event.sessionID))
     yield* ctx.session.hook("experimental.ws.handshake", (event) => augment(modelSpans, event.sessionID))
     yield* ctx.tool.hook("execute.before", () => augment(toolSpans))
-    yield* ctx.tool.hook("execute.after", (event) =>
-      augment(toolSpans, undefined, event.tool === "shell" || event.tool === "bash" ? event : undefined))
+    yield* ctx.tool.hook("execute.after", () => augment(toolSpans))
   }),
 })
