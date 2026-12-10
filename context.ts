@@ -66,7 +66,7 @@ function afterSetup(input: string): string {
 
 const unknownShellBucket = "shell.unknown"
 
-function shellBucket(command: unknown, depth = 0): string {
+export function shellBucket(command: unknown, depth = 0): string {
   if (typeof command !== "string") return unknownShellBucket
   let remaining = command
   let head: RegExpExecArray | null
