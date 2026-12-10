@@ -48,6 +48,34 @@ test("skip shell configuration before attributing the command", () => {
   }
 })
 
+test("resolve static env, exec, and shell -c wrappers in events and request buckets", () => {
+  for (const command of [
+    "bash -c 'git status; rg TODO' _",
+    "VAR=value bash --norc -e -c 'git status; rg TODO' _ arg",
+    'exec -a myname /usr/bin/env -u OLD -- FOO="$HOME" bash -lc \'git status; rg TODO\' _',
+  ]) {
+    assert.deepEqual(shellStatements({ command }), [
+      { name: "git", commandTokens: encode("git status").length },
+      { name: "rg", commandTokens: encode("rg TODO").length },
+    ], command)
+  }
+  for (const [command, name] of [
+    ["env FOO=1 git status", "git"], ["exec git status", "git"],
+    ["exec -cl -- git status", "git"], ["env -C /tmp git status | git diff", "git"],
+    ['rev="$(env FOO=1 git rev-parse HEAD)"', "git"],
+    ["bash -c 'git status' _ \"$(date)\"", "mixed"],
+    ["env -i", "env"], ["env -S \"$CMD\"", "env"], ["exec >log", "exec"],
+  ]) {
+    assert.deepEqual(shellStatements({ command }), [{ name, commandTokens: encode(command).length }], command)
+    const call = { type: "tool-call", name: "shell", id: "1", input: { command } }
+    const result = { type: "tool-result", name: "shell", id: "1", result: { type: "text", value: "ok" } }
+    const usage = estimateContext({ system: [], tools: {}, messages: [
+      { role: "assistant", content: [call] }, { role: "tool", content: [result] },
+    ] })
+    assert.equal(usage.buckets[`shell.${name}`], usage.total, command)
+  }
+})
+
 test("attribute shell arguments and interleaved results to single or mixed buckets", () => {
   const commands = ["bash -lc '/usr/bin/git diff | head'", "rg needle", "$COMMAND --version"]
   const output = ["diff text", "search matches", "unknown"]

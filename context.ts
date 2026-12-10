@@ -57,12 +57,65 @@ function combined(names: Set<string>) {
   return names.values().next().value ?? "shell"
 }
 
+// Return the target word after env/exec, or the wrapper itself when its
+// options are opaque or it was invoked without a command.
+function targetIndex(words: Word[]) {
+  let head = 0
+  while (head < words.length) {
+    const path = literal(words[head])
+    const env = path?.split("/").pop() === "env"
+    if (!env && path !== "exec") break
+    let i = head + 1
+    for (; i < words.length; i++) {
+      const option = literal(words[i])
+      if (option === "--") { i++; break }
+      if (!option?.startsWith("-")) break
+      if (env && ["-i", "-", "--ignore-environment"].includes(option)) continue
+      if (!env && /^-[cl]+$/.test(option)) continue
+      if (env && /^(--(unset|chdir|argv0)=|-[uCa].+)/.test(option)) continue
+      if (env ? ["-u", "-C", "-a", "--unset", "--chdir", "--argv0"].includes(option) : option === "-a") {
+        i++ // option operand, not a command name
+        continue
+      }
+      return head
+    }
+    if (env) {
+      while (i < words.length) {
+        const first = words[i].parts[0]
+        const prefix = literal(words[i]) ?? (first?.type === "Literal" ? first.value : "")
+        if (!/^[A-Za-z_]\w*=/.test(prefix)) break
+        i++
+      }
+    }
+    if (i >= words.length) break
+    head = i
+  }
+  return head
+}
+
+function inlineScript(words: Word[], head: number) {
+  const shell = literal(words[head])?.split("/").pop() ?? ""
+  if (!/^(bash|sh|dash|zsh|ksh)$/.test(shell)) return undefined
+  let hasCommand = false
+  let i = head + 1
+  for (; i < words.length; i++) {
+    const flag = literal(words[i])
+    if (flag === "--") { i++; break }
+    if (shell === "bash" && (flag === "--noprofile" || flag === "--norc")) continue
+    if (flag === "-o" || flag === "-O") { i++; continue }
+    if (!flag || !/^-[a-zA-Z]+$/.test(flag)) break
+    if (/[oO]/.test(flag)) return undefined
+    if (flag.includes("c")) hasCommand = true
+  }
+  return hasCommand ? literal(words[i]) : undefined
+}
+
 // Inspect command heads even inside quoted substitutions. Substitution AST
 // offsets are relative to their own source; only collect names in those trees.
-function inspect(node: unknown, names: Set<string>, bodies: Word[]): void {
+function inspect(node: unknown, names: Set<string>, bodies: Word[], depth: number): void {
   if (!record(node)) return
   if (node.type === "CmdSubst" || node.type === "ProcSubst") {
-    inspect(node.stmts, names, [])
+    inspect(node.stmts, names, [], depth)
     return
   }
   if (node.type === "Statement") {
@@ -73,30 +126,34 @@ function inspect(node: unknown, names: Set<string>, bodies: Word[]): void {
     }
   }
   if (node.type === "SimpleCommand" && Array.isArray(node.words) && node.words.length) {
-    const path = literal(node.words[0])
-    if (!path || !setupCommands.has(path)) {
+    const head = targetIndex(node.words)
+    const path = literal(node.words[head])
+    const script = depth < 4 ? inlineScript(node.words, head) : undefined
+    if (script !== undefined) {
+      for (const submission of analyzeScript(script, depth + 1)) names.add(submission.name)
+    } else if (!path || !setupCommands.has(path)) {
       const base = path?.split("/").pop() ?? ""
       names.add(/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(base) ? base : "shell")
     }
   }
   if (node.type === "Redirect" && node.heredoc) bodies.push(node.heredoc as Word)
-  for (const child of Object.values(node)) inspect(child, names, bodies)
+  for (const child of Object.values(node)) inspect(child, names, bodies, depth)
 }
 
 function analyzeStatement(source: string, stmt: Statement, depth: number): Submission[] {
   const { command } = stmt
-  if (command.type === "SimpleCommand" && command.words) {
-    const [head, option, argument] = command.words
-    const shell = literal(head)?.split("/").pop() ?? ""
-    const script = literal(argument)
-    if (depth < 4 && /^(bash|sh|dash|zsh|ksh)$/.test(shell) && /^-[a-zA-Z]*c$/.test(literal(option) ?? "") &&
-        script !== undefined && !command.redirects?.length && !command.assignments?.length && command.words.length === 3) {
-      return analyzeScript(script, depth + 1)
-    }
-  }
   const names = new Set<string>()
   const bodies: Word[] = []
-  inspect(stmt, names, bodies)
+  const words = command.type === "SimpleCommand" ? command.words : undefined
+  const script = depth < 4 && words ? inlineScript(words, targetIndex(words)) : undefined
+  if (command.type === "SimpleCommand" && script !== undefined) {
+    // Preserve attribution for substitutions in assignments, positional
+    // arguments, or redirects that the outer shell evaluates first.
+    inspect([command.assignments, words, command.redirects], names, bodies, depth)
+    const submitted = analyzeScript(script, depth + 1)
+    if (!names.size && !bodies.length) return submitted
+    for (const statement of submitted) names.add(statement.name)
+  } else inspect(stmt, names, bodies, depth)
   if (!names.size) return []
   const end = stmt.end!.offset
   let text = source.slice(stmt.pos!.offset, end)
