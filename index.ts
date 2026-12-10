@@ -85,8 +85,17 @@ export default Plugin.define({
           target.attribute(`${prefix}.tool_results`, estimate.toolResults)
           target.attribute("opencode.context.text_encoding", "o200k_base")
           for (const [name, usage] of estimate.byTool) {
+            if (name === "shell") continue
             target.event("opencode.context.tool_usage", target.status.startTime, {
               "gen_ai.tool.name": name,
+              [`${prefix}.tool_calls`]: usage.calls,
+              [`${prefix}.tool_results`]: usage.results,
+            })
+          }
+          for (const [bucket, usage] of estimate.byShell) {
+            target.event("opencode.context.tool_usage", target.status.startTime, {
+              "gen_ai.tool.name": "shell",
+              ...(bucket === "shell" ? {} : { "opencode.tool.command": bucket.slice("shell.".length) }),
               [`${prefix}.tool_calls`]: usage.calls,
               [`${prefix}.tool_results`]: usage.results,
             })

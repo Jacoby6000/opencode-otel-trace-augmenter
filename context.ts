@@ -125,12 +125,13 @@ function mediaPartTokens(part: Record<string, unknown>) {
 export function estimateContext(prompt: Prompt) {
   const buckets: Record<string, number> = {}
   const byTool = new Map<string, { calls: number; results: number }>()
+  const byShell = new Map<string, { calls: number; results: number }>()
   const shellCalls = new Map<string, string>()
   let toolCalls = 0
   let toolResults = 0
-  function toolUsage(name: string) {
-    const usage = byTool.get(name) ?? { calls: 0, results: 0 }
-    byTool.set(name, usage)
+  function toolUsage(name: string, map = byTool) {
+    const usage = map.get(name) ?? { calls: 0, results: 0 }
+    map.set(name, usage)
     return usage
   }
   function add(bucket: string, tokens: number) {
@@ -192,6 +193,7 @@ export function estimateContext(prompt: Prompt) {
           if (bucket === "shell") {
             bucket = shellBucket(record(part.input) ? part.input.command : undefined)
             if (part.id) shellCalls.set(part.id, bucket)
+            if (part.name === "shell") toolUsage(bucket, byShell).calls += count
           }
           add(bucket, count)
           toolUsage(part.name).calls += count
@@ -214,6 +216,7 @@ export function estimateContext(prompt: Prompt) {
           }
           add(bucket, resultText)
           add("media", media)
+          if (part.name === "shell") toolUsage(bucket, byShell).results += resultText + media
           toolUsage(part.name).results += resultText + media
           toolResults += resultText + media
           break
@@ -223,5 +226,5 @@ export function estimateContext(prompt: Prompt) {
     }
   }
   const total = Object.values(buckets).reduce((sum, n) => sum + n, 0)
-  return { buckets, standing, total, toolCalls, toolResults, byTool }
+  return { buckets, standing, total, toolCalls, toolResults, byTool, byShell }
 }

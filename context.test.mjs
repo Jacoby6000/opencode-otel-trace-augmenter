@@ -29,6 +29,10 @@ test("attribute shell arguments and interleaved results to the first literal com
   ] })
   for (const [i, bucket] of ["shell.git", "shell.rg", "shell"].entries()) {
     assert.equal(usage.buckets[bucket], encode("shell").length + encode(JSON.stringify(calls[i].input)).length + encode(output[i]).length)
+    assert.deepEqual(usage.byShell.get(bucket), {
+      calls: encode("shell").length + encode(JSON.stringify(calls[i].input)).length,
+      results: encode(output[i]).length,
+    })
   }
   assert.equal(usage.total, usage.toolCalls + usage.toolResults)
   assert.deepEqual(usage.byTool.get("shell"), { calls: usage.toolCalls, results: usage.toolResults })
@@ -64,7 +68,7 @@ test("inline media counts as media, not prompt text", () => {
       type: "media", media: { mediaType: "image/png", source: { type: "base64", data: "1234" } },
     }] }],
   })
-  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 }, toolCalls: 0, toolResults: 0, byTool: new Map() })
+  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 }, toolCalls: 0, toolResults: 0, byTool: new Map(), byShell: new Map() })
 })
 
 test("per-tool call and mixed result subtotals do not inflate the total", () => {
