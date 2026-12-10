@@ -1,7 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { estimateContext } from "./context.ts"
+import { estimateContext, shellStatements } from "./context.ts"
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
+
+test("shell statement events keep duplicate commands and ignore nested separators", () => {
+  assert.deepEqual(shellStatements({ command: "set -e; git add .; git commit -m 'one; two'; rev=$(git rev-parse HEAD); echo \"$rev\" | head;" }),
+    ["git", "git", "git", "echo"])
+  assert.deepEqual(shellStatements({ command: "cd /tmp; export A=1; A=\"$HOME\"; cat <<'EOF'\na;b\nEOF\npwd" }), ["cat", "pwd"])
+  assert.deepEqual(shellStatements({ command: "echo 'unterminated" }), ["shell"])
+})
 
 test("skip shell configuration before attributing the command", () => {
   for (const [command, expected] of [

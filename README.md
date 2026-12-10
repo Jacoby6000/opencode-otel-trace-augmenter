@@ -37,4 +37,10 @@ On `SessionStep.attempt`, `opencode.context.estimated_tokens.*` describes the pr
 
 Text uses `o200k_base` for every model (a proxy where the model uses a different encoding). Media uses type/size estimates. The counts describe retained request content, not unique outputs or billed usage. Tool definitions are counted separately; prior tool calls and results count again when resent. Code Mode calls are attributed to the outer tool visible in the prompt. Provider framing, serialization, and prompt rewrites can change the actual count.
 
+## Shell statement counts
+
+Each shell `Tool.execute` span records one `opencode.shell.statement` event per top-level non-setup statement in the submitted script. `set -e; git add .; git status` records two `git` events, with `opencode.shell.index` values 1 and 2. Quoted semicolons do not split a statement. Pipelines and `&&` chains remain one statement. The events describe submitted statements, even if an earlier failure stopped the script. Output and its token estimate remain shared by the tool call.
+
+In Tempo, find matching spans with `{ event:name = "opencode.shell.statement" && event.opencode.shell.command = "git" }`. Count events rather than matching spans to include repeated commands.
+
 Verified with OpenCode 2.4.6 and HTTP model calls. The plugin relies on native span names; check captured spans after upgrading OpenCode.

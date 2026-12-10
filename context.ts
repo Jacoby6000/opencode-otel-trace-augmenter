@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 // Use the plugin's pinned local installation. The long-running service can
 // fail bare-package resolution when loading this plugin in a new worktree.
 import { countTokens } from "./node_modules/gpt-tokenizer/esm/encoding/o200k_base.js"
+import { parse } from "./node_modules/@aliou/sh/dist/index.js"
 
 type Prompt = Pick<SessionContext, "system" | "messages" | "tools">
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null
@@ -99,6 +100,37 @@ function shellBucket(command: unknown, depth = 0): string {
     if (script) return shellBucket(script[1] ?? script[2], depth + 1)
   }
   return `shell.${name}`
+}
+
+export function shellStatements(input: unknown): string[] {
+  if (!record(input) || typeof input.command !== "string") return []
+  const source = input.command
+  const names: string[] = []
+  try {
+    for (const { command, pos, end } of parse(source).ast.body) {
+      if (command.type === "DeclClause") continue
+      if (command.type === "SimpleCommand") {
+        const first = command.words?.[0]?.parts[0]
+        if (first?.type === "Literal" && command.words?.[0].parts.length === 1 && setupCommands.has(first.value)) continue
+        if (!first && command.assignments?.length) {
+          const parts = command.assignments.flatMap(a => a.value?.parts ?? [])
+          // A common standalone statement: revision=$(git rev-parse HEAD).
+          const sub = parts.length === 1 && parts[0].type === "CmdSubst" ? parts[0] : undefined
+          const nested = sub?.stmts.length === 1 ? sub.stmts[0].command : undefined
+          const word = nested?.type === "SimpleCommand" ? nested.words?.[0] : undefined
+          if (word?.parts.length === 1 && word.parts[0].type === "Literal") {
+            names.push(shellBucket(word.parts[0].value).replace(/^shell\./, ""))
+          }
+          continue
+        }
+      }
+      names.push(shellBucket(source.slice(pos.offset, end.offset)).replace(/^shell\./, ""))
+    }
+  } catch {
+    // Unsupported dialect or incomplete input must not interfere with execution.
+    return ["shell"]
+  }
+  return names
 }
 
 function mediaTokens(mime: string, base64Length: number) {
