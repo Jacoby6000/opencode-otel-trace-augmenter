@@ -39,19 +39,63 @@ function toolBucket(name: string) {
   return "tool_io"
 }
 
-// Read only a literal command head. Never evaluate shell input or use result
-// text to infer a command. A pipeline's output has no per-process boundaries.
+const setupCommands = new Set(["set", "setopt", "unsetopt", "shopt", "export", "unset", "readonly", "declare", "typeset", "umask", "cd"])
+const literalWord = /(?:[^\s'"\\;&|<>()`$]+|'[^']*'|"(?:\\[\s\S]|[^"\\`$]|\$(?![({]))*"|\\[\s\S]|\$(?![({]))+/y
+
+// Consume plain shell words without mistaking quoted or escaped separators
+// for commands. Stop on unsupported syntax (e.g. substitutions or heredocs).
+function afterSetup(input: string): string {
+  const spaces = /[ \t]*/y
+  let pos = 0
+  while (pos < input.length) {
+    spaces.lastIndex = pos
+    spaces.exec(input)
+    pos = spaces.lastIndex
+    if (input[pos] === "#") {
+      pos = input.indexOf("\n", pos)
+      if (pos < 0) return ""
+    }
+    if (input.startsWith("&&", pos) || input.startsWith("||", pos)) return input.slice(pos + 2)
+    if (input[pos] === "\n" || input[pos] === ";" || input[pos] === "|" || input[pos] === "&") return input.slice(pos + 1)
+    literalWord.lastIndex = pos
+    if (!literalWord.exec(input)) return ""
+    pos = literalWord.lastIndex
+  }
+  return ""
+}
+
 function shellBucket(command: unknown, depth = 0): string {
   if (typeof command !== "string") return "shell"
-  const head = /^\s*(?:'([^']+)'|"([^"$`\\]+)"|([^\s;&|<>()'"\\]+))(?=$|[\s;&|<>])/.exec(command)
-  if (!head) return "shell"
-  const path = head[1] ?? head[2] ?? head[3]
+  let remaining = command
+  let head: RegExpExecArray | null
+  let path: string
+  while (true) {
+    remaining = remaining.trimStart()
+    if (remaining.startsWith("#")) {
+      const end = remaining.indexOf("\n")
+      if (end < 0) return "shell"
+      remaining = remaining.slice(end + 1)
+      continue
+    }
+    if (/^[A-Za-z_]\w*=/.test(remaining)) {
+      literalWord.lastIndex = 0
+      literalWord.exec(remaining)
+      if (!/^(?:$|\s|;|&&|\|\|)/.test(remaining.slice(literalWord.lastIndex))) return "shell"
+      remaining = remaining.slice(literalWord.lastIndex).replace(/^[ \t]*(?:&&|\|\||;)/, "")
+      continue
+    }
+    head = /^(?:'([^']+)'|"([^"$`\\]+)"|([^\s;&|<>()'"\\]+))(?=$|[\s;&|<>])/.exec(remaining)
+    if (!head) return "shell"
+    path = head[1] ?? head[2] ?? head[3]
+    if (!setupCommands.has(path)) break
+    remaining = afterSetup(remaining.slice(head[0].length))
+  }
   if (!/^[a-zA-Z0-9_./+#-]+$/.test(path)) return "shell"
   const name = path.split("/").at(-1) ?? ""
   if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(name)) return "shell"
   if (/^(if|for|while|until|case|function|then|do|else|elif|in|select)$/.test(name)) return "shell"
   if (depth < 3 && /^(bash|sh|dash|zsh|ksh)$/.test(name)) {
-    const script = /^[ \t]+-[a-zA-Z]*c[ \t]+(?:'([^']*)'|"([^"$`\\]*)")(?=$|[\s;&|<>])/.exec(command.slice(head[0].length))
+    const script = /^[ \t]+-[a-zA-Z]*c[ \t]+(?:'([^']*)'|"([^"$`\\]*)")(?=$|[\s;&|<>])/.exec(remaining.slice(head[0].length))
     if (script) return shellBucket(script[1] ?? script[2], depth + 1)
   }
   return `shell.${name}`

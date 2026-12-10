@@ -3,6 +3,22 @@ import test from "node:test"
 import { estimateContext } from "./context.ts"
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
+test("skip shell configuration before attributing the command", () => {
+  for (const [command, expected] of [
+    ["set -e; git add file; git commit -m 'test retries'; declarations=$(git rev-parse HEAD)", "shell.git"],
+    ["bash -lc 'set -eu; shopt -s nullglob && rg pattern'", "shell.rg"],
+    ['export LABEL="a; b" && cd "repo && tools"; MODE=debug cargo test', "shell.cargo"],
+    ["set -- a\\;b; unset OLD # ; false\n# comment\numask 077\nls", "shell.ls"],
+    ["setopt extendedglob; FOO='a;b'; readonly FOO", "shell"],
+    ["export X=$(printf 'a;b'); git status", "shell"],
+    ["/custom/bin/set -e; git status", "shell.set"],
+  ]) {
+    const part = { type: "tool-call", name: "shell", id: "call", input: { command } }
+    const usage = estimateContext({ system: [], tools: {}, messages: [{ role: "assistant", content: [part] }] })
+    assert.deepEqual(Object.keys(usage.buckets), [expected], command)
+  }
+})
+
 test("attribute shell arguments and interleaved results to the first literal command", () => {
   const commands = ["bash -lc '/usr/bin/git diff | head'", "rg needle", "$COMMAND --version"]
   const output = ["diff text", "search matches", "unknown"]
