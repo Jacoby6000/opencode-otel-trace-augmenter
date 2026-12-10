@@ -1,6 +1,8 @@
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { createHash } from "node:crypto"
-import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
+// Use the plugin's pinned local installation. The long-running service can
+// fail bare-package resolution when loading this plugin in a new worktree.
+import { countTokens } from "./node_modules/gpt-tokenizer/esm/encoding/o200k_base.js"
 
 type Prompt = Pick<SessionContext, "system" | "messages" | "tools">
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null
