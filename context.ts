@@ -39,6 +39,24 @@ function toolBucket(name: string) {
   return "tool_io"
 }
 
+// Read only a literal command head. Never evaluate shell input or use result
+// text to infer a command. A pipeline's output has no per-process boundaries.
+function shellBucket(command: unknown, depth = 0): string {
+  if (typeof command !== "string") return "shell"
+  const head = /^\s*(?:'([^']+)'|"([^"$`\\]+)"|([^\s;&|<>()'"\\]+))(?=$|[\s;&|<>])/.exec(command)
+  if (!head) return "shell"
+  const path = head[1] ?? head[2] ?? head[3]
+  if (!/^[a-zA-Z0-9_./+#-]+$/.test(path)) return "shell"
+  const name = path.split("/").at(-1) ?? ""
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(name)) return "shell"
+  if (/^(if|for|while|until|case|function|then|do|else|elif|in|select)$/.test(name)) return "shell"
+  if (depth < 3 && /^(bash|sh|dash|zsh|ksh)$/.test(name)) {
+    const script = /^[ \t]+-[a-zA-Z]*c[ \t]+(?:'([^']*)'|"([^"$`\\]*)")(?=$|[\s;&|<>])/.exec(command.slice(head[0].length))
+    if (script) return shellBucket(script[1] ?? script[2], depth + 1)
+  }
+  return `shell.${name}`
+}
+
 function mediaTokens(mime: string, base64Length: number) {
   if (mime.startsWith("image/")) return 1500
   if (mime === "application/pdf") return 2000
@@ -63,6 +81,7 @@ function mediaPartTokens(part: Record<string, unknown>) {
 export function estimateContext(prompt: Prompt) {
   const buckets: Record<string, number> = {}
   const byTool = new Map<string, { calls: number; results: number }>()
+  const shellCalls = new Map<string, string>()
   let toolCalls = 0
   let toolResults = 0
   function toolUsage(name: string) {
@@ -112,8 +131,10 @@ export function estimateContext(prompt: Prompt) {
           } else if (part.text.startsWith("<skill_content ")) bucket = "skills"
           else if (part.text.startsWith("<conversation-checkpoint>")) bucket = "compaction"
           else if (part.text.startsWith("\n\nAttached ")) bucket = "files"
-          else if (metadata.source === "shell" || part.text.startsWith("The following shell command was executed by the user:")) bucket = "shell"
-          else if (metadata.source === "subagent") bucket = "agents"
+          else if (metadata.source === "shell" || part.text.startsWith("The following shell command was executed by the user:")) {
+            const command = /^The following shell command was executed by the user:\n\nCommand:\n([\s\S]*?)\n\nOutput:\n/.exec(part.text)
+            bucket = shellBucket(command?.[1])
+          } else if (metadata.source === "subagent") bucket = "agents"
           else if (metadata.source === "codemode") bucket = "codemode"
           else if (metadata.instruction) bucket = "instructions"
           else if (metadata.notice || part.text.startsWith("<system-update>")) bucket = "notices"
@@ -123,13 +144,19 @@ export function estimateContext(prompt: Prompt) {
         case "reasoning": text("reasoning", part.text); break
         case "tool-call": {
           const count = tokens(part.name) + tokens(JSON.stringify(part.input) ?? "")
-          add(toolBucket(part.name), count)
+          let bucket = toolBucket(part.name)
+          if (bucket === "shell") {
+            bucket = shellBucket(record(part.input) ? part.input.command : undefined)
+            if (part.id) shellCalls.set(part.id, bucket)
+          }
+          add(bucket, count)
           toolUsage(part.name).calls += count
           toolCalls += count
           break
         }
         case "tool-result": {
-          const bucket = toolBucket(part.name)
+          let bucket = toolBucket(part.name)
+          if (bucket === "shell") bucket = shellCalls.get(part.id) ?? bucket
           let resultText = 0
           let media = 0
           if (part.result.type === "content") {

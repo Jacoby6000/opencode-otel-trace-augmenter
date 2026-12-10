@@ -3,6 +3,21 @@ import test from "node:test"
 import { estimateContext } from "./context.ts"
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
+test("attribute shell arguments and interleaved results to the first literal command", () => {
+  const commands = ["bash -lc '/usr/bin/git diff | head'", "rg needle", "$COMMAND --version"]
+  const output = ["diff text", "search matches", "unknown"]
+  const calls = commands.map((command, i) => ({ type: "tool-call", name: "shell", id: String(i), input: { command } }))
+  const results = calls.map(({ name, id }, i) => ({ type: "tool-result", name, id, result: { type: "text", value: output[i] } }))
+  const usage = estimateContext({ system: [], tools: {}, messages: [
+    { role: "assistant", content: calls }, { role: "tool", content: results.reverse() },
+  ] })
+  for (const [i, bucket] of ["shell.git", "shell.rg", "shell"].entries()) {
+    assert.equal(usage.buckets[bucket], encode("shell").length + encode(JSON.stringify(calls[i].input)).length + encode(output[i]).length)
+  }
+  assert.equal(usage.total, usage.toolCalls + usage.toolResults)
+  assert.deepEqual(usage.byTool.get("shell"), { calls: usage.toolCalls, results: usage.toolResults })
+})
+
 test("standing overhead counts each instruction block and schema once", () => {
   const schema = { description: "Run a command", input: { type: "object" } }
   const skills = "s".repeat(40)
