@@ -68,7 +68,7 @@ export default Plugin.define({
       }
       if (!targets.length) return
       const directory = ctx.location.directory
-      const attributes = inherited ?? (yield* Effect.promise(() => projectAttributes(directory)))
+      const attributes = inherited ?? (yield* Effect.promise(() => projectAttributes(directory, ctx.location.project.canonical)))
       for (const target of targets) {
         target.attribute("location.directory", directory)
         for (const [key, value] of Object.entries(attributes)) target.attribute(key, value)

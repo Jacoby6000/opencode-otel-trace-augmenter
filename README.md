@@ -17,12 +17,12 @@ OpenCode discovers the plugin in that directory. [Configure native OTLP export](
 | Attribute | Value |
 | --- | --- |
 | `location.directory` | OpenCode working directory |
-| `project.name` | Last path component of `origin`, without `.git` |
+| `project.name` | Repository name from `origin`; falls back to the folder name of OpenCode’s canonical project root |
 | `project.org` | Immediate parent namespace of a hosted origin |
 | `project.branch` | Worktree branch; omitted on detached HEAD |
 | `project.ref` | Full commit SHA; omitted before the first commit |
 
-Missing Git fields are omitted. Outside a repository, only `location.directory` is added.
+Missing Git fields are omitted. The folder fallback also applies outside Git repositories. A filesystem root has no folder name.
 
 ## Context estimates
 
