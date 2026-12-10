@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 // Use the plugin's pinned local installation. The long-running service can
 // fail bare-package resolution when loading this plugin in a new worktree.
 import { countTokens } from "./node_modules/gpt-tokenizer/esm/encoding/o200k_base.js"
-import { parse } from "./node_modules/@aliou/sh/dist/index.js"
+import { parse, type Statement, type Word } from "./node_modules/@aliou/sh/dist/index.js"
 
 type Prompt = Pick<SessionContext, "system" | "messages" | "tools">
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null
@@ -41,101 +41,95 @@ function toolBucket(name: string) {
 }
 
 const setupCommands = new Set(["set", "setopt", "unsetopt", "shopt", "export", "unset", "readonly", "declare", "typeset", "umask", "cd"])
-const literalWord = /(?:[^\s'"\\;&|<>()`$]+|'[^']*'|"(?:\\[\s\S]|[^"\\`$]|\$(?![({]))*"|\\[\s\S]|\$(?![({]))+/y
+type Submission = { name: string; commandTokens: number }
 
-// Consume plain shell words without mistaking quoted or escaped separators
-// for commands. Stop on unsupported syntax (e.g. substitutions or heredocs).
-function afterSetup(input: string): string {
-  const spaces = /[ \t]*/y
-  let pos = 0
-  while (pos < input.length) {
-    spaces.lastIndex = pos
-    spaces.exec(input)
-    pos = spaces.lastIndex
-    if (input[pos] === "#") {
-      pos = input.indexOf("\n", pos)
-      if (pos < 0) return ""
-    }
-    if (input.startsWith("&&", pos) || input.startsWith("||", pos)) return input.slice(pos + 2)
-    if (input[pos] === "\n" || input[pos] === ";" || input[pos] === "|" || input[pos] === "&") return input.slice(pos + 1)
-    literalWord.lastIndex = pos
-    if (!literalWord.exec(input)) return ""
-    pos = literalWord.lastIndex
+function literal(word?: Word): string | undefined {
+  const part = word?.parts[0]
+  if (!part || word?.parts.length !== 1) return undefined
+  if (part.type === "Literal" || part.type === "SglQuoted") return part.value
+  if (part.type === "DblQuoted" && part.parts.length === 1 && part.parts[0].type === "Literal") {
+    return part.parts[0].value.replace(/\\([$`"\\\n])/g, (_, char) => char === "\n" ? "" : char)
   }
-  return ""
 }
 
-function shellBucket(command: unknown, depth = 0): string {
-  if (typeof command !== "string") return "shell"
-  let remaining = command
-  let head: RegExpExecArray | null
-  let path: string
-  while (true) {
-    remaining = remaining.trimStart()
-    if (remaining.startsWith("#")) {
-      const end = remaining.indexOf("\n")
-      if (end < 0) return "shell"
-      remaining = remaining.slice(end + 1)
-      continue
-    }
-    if (/^[A-Za-z_]\w*=/.test(remaining)) {
-      literalWord.lastIndex = 0
-      literalWord.exec(remaining)
-      if (!/^(?:$|\s|;|&&|\|\|)/.test(remaining.slice(literalWord.lastIndex))) return "shell"
-      remaining = remaining.slice(literalWord.lastIndex).replace(/^[ \t]*(?:&&|\|\||;)/, "")
-      continue
-    }
-    head = /^(?:'([^']+)'|"([^"$`\\]+)"|([^\s;&|<>()'"\\]+))(?=$|[\s;&|<>])/.exec(remaining)
-    if (!head) return "shell"
-    path = head[1] ?? head[2] ?? head[3]
-    if (!setupCommands.has(path)) break
-    remaining = afterSetup(remaining.slice(head[0].length))
-  }
-  if (!/^[a-zA-Z0-9_./+#-]+$/.test(path)) return "shell"
-  const name = path.split("/").at(-1) ?? ""
-  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(name)) return "shell"
-  if (/^(if|for|while|until|case|function|then|do|else|elif|in|select)$/.test(name)) return "shell"
-  if (depth < 3 && /^(bash|sh|dash|zsh|ksh)$/.test(name)) {
-    const script = /^[ \t]+-[a-zA-Z]*c[ \t]+(?:'([^']*)'|"([^"$`\\]*)")(?=$|[\s;&|<>])/.exec(remaining.slice(head[0].length))
-    if (script) return shellBucket(script[1] ?? script[2], depth + 1)
-  }
-  return `shell.${name}`
+function combined(names: Set<string>) {
+  if (names.size > 1) return "mixed"
+  return names.values().next().value ?? "shell"
 }
 
-export function shellStatements(input: unknown): { name: string; commandTokens: number }[] {
-  if (!record(input) || typeof input.command !== "string") return []
-  const source = input.command
-  const statements: { name: string; commandTokens: number }[] = []
+// Inspect command heads even inside quoted substitutions. Substitution AST
+// offsets are relative to their own source; only collect names in those trees.
+function inspect(node: unknown, names: Set<string>, bodies: Word[]): void {
+  if (!record(node)) return
+  if (node.type === "CmdSubst" || node.type === "ProcSubst") {
+    inspect(node.stmts, names, [])
+    return
+  }
+  if (node.type === "Statement") {
+    const command = node.command as Statement["command"]
+    if (!["SimpleCommand", "DeclClause", "Logical", "Pipeline", "Subshell", "Block"].includes(command.type)) {
+      // A definition, conditional or loop is one opaque submitted operation.
+      names.add("shell")
+    }
+  }
+  if (node.type === "SimpleCommand" && Array.isArray(node.words) && node.words.length) {
+    const path = literal(node.words[0])
+    if (!path || !setupCommands.has(path)) {
+      const base = path?.split("/").pop() ?? ""
+      names.add(/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(base) ? base : "shell")
+    }
+  }
+  if (node.type === "Redirect" && node.heredoc) bodies.push(node.heredoc as Word)
+  for (const child of Object.values(node)) inspect(child, names, bodies)
+}
+
+function analyzeStatement(source: string, stmt: Statement, depth: number): Submission[] {
+  const { command } = stmt
+  if (command.type === "SimpleCommand" && command.words) {
+    const [head, option, argument] = command.words
+    const shell = literal(head)?.split("/").pop() ?? ""
+    const script = literal(argument)
+    if (depth < 4 && /^(bash|sh|dash|zsh|ksh)$/.test(shell) && /^-[a-zA-Z]*c$/.test(literal(option) ?? "") &&
+        script !== undefined && !command.redirects?.length && !command.assignments?.length && command.words.length === 3) {
+      return analyzeScript(script, depth + 1)
+    }
+  }
+  const names = new Set<string>()
+  const bodies: Word[] = []
+  inspect(stmt, names, bodies)
+  if (!names.size) return []
+  const end = stmt.end!.offset
+  let text = source.slice(stmt.pos!.offset, end)
+  for (const body of bodies) {
+    if (body.pos!.offset >= end) text += "\n" + source.slice(body.pos!.offset, body.end!.offset)
+  }
+  return [{ name: combined(names), commandTokens: tokens(text) }]
+}
+
+function analyzeScript(source: string, depth = 0): Submission[] {
   try {
-    for (const { command, pos, end } of parse(source).ast.body) {
-      if (command.type === "DeclClause") continue
-      let text = source.slice(pos.offset, end.offset)
-      let bucket = shellBucket(text)
-      if (command.type === "SimpleCommand") {
-        const first = command.words?.[0]?.parts[0]
-        if (first?.type === "Literal" && command.words?.[0].parts.length === 1 && setupCommands.has(first.value)) continue
-        if (!first && command.assignments?.length) {
-          const parts = command.assignments.flatMap(a => a.value?.parts ?? [])
-          // A common standalone statement: revision=$(git rev-parse HEAD).
-          const sub = parts.length === 1 && parts[0].type === "CmdSubst" ? parts[0] : undefined
-          const nested = sub?.stmts.length === 1 ? sub.stmts[0].command : undefined
-          const word = nested?.type === "SimpleCommand" ? nested.words?.[0] : undefined
-          if (word?.parts.length !== 1 || word.parts[0].type !== "Literal") continue
-          bucket = shellBucket(word.parts[0].value)
-        }
-        // A heredoc body can follow another statement on the same command line.
-        for (const redirect of command.redirects ?? []) {
-          const body = redirect.heredoc
-          if (body && body.pos.offset >= end.offset) text += "\n" + source.slice(body.pos.offset, body.end.offset)
-        }
-      }
-      statements.push({ name: bucket.replace(/^shell\./, ""), commandTokens: tokens(text) })
-    }
+    return parse(source).ast.body.flatMap(stmt => analyzeStatement(source, stmt, depth))
   } catch {
-    // Unsupported dialect or incomplete input must not interfere with execution.
     return [{ name: "shell", commandTokens: tokens(source) }]
   }
-  return statements
+}
+
+export function shellStatements(input: unknown) {
+  return record(input) && typeof input.command === "string" ? analyzeScript(input.command) : []
+}
+
+// Request history is reexamined on every step. Cache only the final bucket.
+const shellBuckets = new Map<string, string>()
+function shellBucket(source: unknown) {
+  if (typeof source !== "string") return "shell"
+  const key = createHash("sha256").update(source, "utf16le").digest("base64")
+  const cached = shellBuckets.get(key)
+  if (cached) return cached
+  const name = combined(new Set(analyzeScript(source).map(stmt => stmt.name)))
+  const bucket = name === "shell" ? "shell" : `shell.${name}`
+  if (shellBuckets.size >= 4096) shellBuckets.delete(shellBuckets.keys().next().value!)
+  shellBuckets.set(key, bucket)
+  return bucket
 }
 
 function mediaTokens(mime: string, base64Length: number) {

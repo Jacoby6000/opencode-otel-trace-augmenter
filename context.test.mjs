@@ -5,12 +5,27 @@ import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
 test("shell statement events keep duplicate commands and ignore nested separators", () => {
   const parts = ["git add .", "git commit -m '🌲; two'", "rev=$(git rev-parse HEAD)", 'echo "$rev" | head']
-  const expectedNames = ["git", "git", "git", "echo"]
+  const expectedNames = ["git", "git", "git", "mixed"]
   assert.deepEqual(shellStatements({ command: `set -e; ${parts.join("; ")};` }),
     parts.map((part, i) => ({ name: expectedNames[i], commandTokens: encode(part).length })))
   assert.deepEqual(shellStatements({ command: "cd /tmp; export A=1; A=\"$HOME\"; cat <<'EOF'\na;b\nEOF\npwd" }).map(s => s.name), ["cat", "pwd"])
   const malformed = "echo 'unterminated"
   assert.deepEqual(shellStatements({ command: malformed }), [{ name: "shell", commandTokens: encode(malformed).length }])
+})
+
+test("wrapped commands, quoted substitutions and piped heredocs retain their submitted text", () => {
+  const git = 'rev="$(git rev-parse HEAD)"'
+  const search = "rg 'a;b'"
+  assert.deepEqual(shellStatements({ command: `${git}; bash -lc "${search}; git status"` }), [
+    { name: "git", commandTokens: encode(git).length },
+    { name: "rg", commandTokens: encode(search).length },
+    { name: "git", commandTokens: encode("git status").length },
+  ])
+  const heredoc = `cat <<EOF | head\n${"data ".repeat(200)}\nEOF\n`
+  assert.deepEqual(shellStatements({ command: heredoc + "pwd" }), [
+    { name: "mixed", commandTokens: encode(heredoc).length },
+    { name: "pwd", commandTokens: encode("pwd").length },
+  ])
 })
 
 test("skip shell configuration before attributing the command", () => {
@@ -20,8 +35,12 @@ test("skip shell configuration before attributing the command", () => {
     ['export LABEL="a; b" && cd "repo && tools"; MODE=debug cargo test', "shell.cargo"],
     ["set -- a\\;b; unset OLD # ; false\n# comment\numask 077\nls", "shell.ls"],
     ["setopt extendedglob; FOO='a;b'; readonly FOO", "shell"],
-    ["export X=$(printf 'a;b'); git status", "shell"],
-    ["/custom/bin/set -e; git status", "shell.set"],
+    ["export X=$(printf 'a;b'); git status", "shell.mixed"],
+    ["git status; rg TODO", "shell.mixed"],
+    ['rev="$(git rev-parse HEAD)"; git status', "shell.git"],
+    ["'set' -e; rg TODO", "shell.rg"],
+    ["/custom/bin/set -e", "shell.set"],
+    ["/custom/bin/set -e; git status", "shell.mixed"],
   ]) {
     const part = { type: "tool-call", name: "shell", id: "call", input: { command } }
     const usage = estimateContext({ system: [], tools: {}, messages: [{ role: "assistant", content: [part] }] })
@@ -29,7 +48,7 @@ test("skip shell configuration before attributing the command", () => {
   }
 })
 
-test("attribute shell arguments and interleaved results to the first literal command", () => {
+test("attribute shell arguments and interleaved results to single or mixed buckets", () => {
   const commands = ["bash -lc '/usr/bin/git diff | head'", "rg needle", "$COMMAND --version"]
   const output = ["diff text", "search matches", "unknown"]
   const calls = commands.map((command, i) => ({ type: "tool-call", name: "shell", id: String(i), input: { command } }))
@@ -37,7 +56,7 @@ test("attribute shell arguments and interleaved results to the first literal com
   const usage = estimateContext({ system: [], tools: {}, messages: [
     { role: "assistant", content: calls }, { role: "tool", content: results.reverse() },
   ] })
-  for (const [i, bucket] of ["shell.git", "shell.rg", "shell"].entries()) {
+  for (const [i, bucket] of ["shell.mixed", "shell.rg", "shell"].entries()) {
     assert.equal(usage.buckets[bucket], encode("shell").length + encode(JSON.stringify(calls[i].input)).length + encode(output[i]).length)
   }
   assert.equal(usage.total, usage.toolCalls + usage.toolResults)
