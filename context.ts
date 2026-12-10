@@ -1,8 +1,22 @@
 import type { SessionContext } from "@opencode/plugin/effect/session"
+import { createHash } from "node:crypto"
+import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
 
 type Prompt = Pick<SessionContext, "system" | "messages" | "tools">
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null
-const jsonLength = (v: unknown) => JSON.stringify(v)?.length ?? 0
+const ordinaryText = { disallowedSpecial: new Set<string>() }
+// Repeated prompt history can be large. Cache counts, never the prompt itself.
+const cache = new Map<string, number>()
+function tokens(value: string) {
+  if (value.length < 256) return countTokens(value, ordinaryText)
+  const key = createHash("sha256").update(value, "utf16le").digest("base64")
+  const cached = cache.get(key)
+  if (cached !== undefined) return cached
+  const count = countTokens(value, ordinaryText)
+  if (cache.size >= 4096) cache.delete(cache.keys().next().value!)
+  cache.set(key, count)
+  return count
+}
 
 function instructionBucket(key: string) {
   switch (key) {
@@ -46,11 +60,19 @@ function mediaPartTokens(part: Record<string, unknown>) {
 
 export function estimateContext(prompt: Prompt) {
   const buckets: Record<string, number> = {}
+  const byTool = new Map<string, { calls: number; results: number }>()
+  let toolCalls = 0
+  let toolResults = 0
+  function toolUsage(name: string) {
+    const usage = byTool.get(name) ?? { calls: 0, results: 0 }
+    byTool.set(name, usage)
+    return usage
+  }
   function add(bucket: string, tokens: number) {
     if (tokens > 0) buckets[bucket] = (buckets[bucket] ?? 0) + tokens
   }
-  function text(bucket: string, length: number, charsPerToken = 4) {
-    add(bucket, Math.round(length / charsPerToken))
+  function text(bucket: string, value: string) {
+    add(bucket, tokens(value))
   }
 
   for (const part of prompt.system) {
@@ -63,17 +85,17 @@ export function estimateContext(prompt: Prompt) {
         // Earlier hooks may have rewritten this part. Count only text still present.
         const at = part.text.indexOf(source.text, cursor)
         if (at < 0) continue
-        text("instructions", at - cursor)
+        text("instructions", part.text.slice(cursor, at))
         const bucket = instructionBucket(source.key)
-        text(bucket, source.text.length, bucket === "cm_catalog" ? 3.5 : 4)
+        text(bucket, source.text)
         cursor = at + source.text.length
       }
     }
-    text("instructions", part.text.length - cursor)
+    text("instructions", part.text.slice(cursor))
   }
 
   for (const [name, tool] of Object.entries(prompt.tools)) {
-    text("tools", jsonLength({ name, description: tool.description, inputSchema: tool.input }), 3.5)
+    text("tools", JSON.stringify({ name, description: tool.description, inputSchema: tool.input }))
   }
   const standing = Object.values(buckets).reduce((sum, n) => sum + n, 0)
   for (const message of prompt.messages) {
@@ -93,22 +115,34 @@ export function estimateContext(prompt: Prompt) {
           else if (metadata.source === "codemode") bucket = "codemode"
           else if (metadata.instruction) bucket = "instructions"
           else if (metadata.notice || part.text.startsWith("<system-update>")) bucket = "notices"
-          text(bucket, part.text.length)
+          text(bucket, part.text)
           break
         }
-        case "reasoning": text("reasoning", part.text.length); break
-        case "tool-call": text(toolBucket(part.name), part.name.length + jsonLength(part.input), 3.5); break
+        case "reasoning": text("reasoning", part.text); break
+        case "tool-call": {
+          const count = tokens(part.name) + tokens(JSON.stringify(part.input) ?? "")
+          add(toolBucket(part.name), count)
+          toolUsage(part.name).calls += count
+          toolCalls += count
+          break
+        }
         case "tool-result": {
           const bucket = toolBucket(part.name)
+          let resultText = 0
+          let media = 0
           if (part.result.type === "content") {
             for (const item of part.result.value) {
-              if (item.type === "text") text(bucket, item.text.length, 3.5)
-              else add("media", mediaTokens(item.mime, item.uri.startsWith("data:") ? item.uri.length - item.uri.indexOf(",") - 1 : 0))
+              if (item.type === "text") resultText += tokens(item.text)
+              else media += mediaTokens(item.mime, item.uri.startsWith("data:") ? item.uri.length - item.uri.indexOf(",") - 1 : 0)
             }
           } else {
             const value = part.result.value
-            text(bucket, typeof value === "string" ? value.length : jsonLength(value), 3.5)
+            resultText = tokens(typeof value === "string" ? value : JSON.stringify(value) ?? "")
           }
+          add(bucket, resultText)
+          add("media", media)
+          toolUsage(part.name).results += resultText + media
+          toolResults += resultText + media
           break
         }
         case "media": add("media", mediaPartTokens(part)); break
@@ -116,5 +150,5 @@ export function estimateContext(prompt: Prompt) {
     }
   }
   const total = Object.values(buckets).reduce((sum, n) => sum + n, 0)
-  return { buckets, standing, total }
+  return { buckets, standing, total, toolCalls, toolResults, byTool }
 }

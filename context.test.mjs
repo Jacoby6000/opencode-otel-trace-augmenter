@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { estimateContext } from "./context.ts"
+import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
 test("standing overhead counts each instruction block and schema once", () => {
   const schema = { description: "Run a command", input: { type: "object" } }
@@ -19,10 +20,11 @@ test("standing overhead counts each instruction block and schema once", () => {
     }] }],
   }
   const result = estimateContext(prompt)
-  const tools = Math.round(JSON.stringify({ name: "shell", description: schema.description, inputSchema: schema.input }).length / 3.5)
-  assert.deepEqual(result.buckets, { instructions: 1, skills: 10, tools, shell: 10 })
-  assert.equal(result.standing, 11 + tools)
-  assert.equal(result.total, result.standing + 10)
+  const tools = encode(JSON.stringify({ name: "shell", description: schema.description, inputSchema: schema.input })).length
+  const shell = encode("x".repeat(35)).length
+  assert.deepEqual(result.buckets, { instructions: 1, skills: encode(skills).length, tools, shell })
+  assert.equal(result.standing, 1 + encode(skills).length + tools)
+  assert.equal(result.total, result.standing + shell)
 })
 
 test("inline media counts as media, not prompt text", () => {
@@ -31,5 +33,27 @@ test("inline media counts as media, not prompt text", () => {
       type: "media", media: { mediaType: "image/png", source: { type: "base64", data: "1234" } },
     }] }],
   })
-  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 } })
+  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 }, toolCalls: 0, toolResults: 0, byTool: new Map() })
+})
+
+test("per-tool call and mixed result subtotals do not inflate the total", () => {
+  const input = { path: "/日本語" }
+  const output = "<|endoftext|>"
+  const usage = estimateContext({ system: [], tools: {}, messages: [
+    { role: "assistant", content: [{ type: "tool-call", name: "read", input }] },
+    { role: "tool", content: [
+      { type: "tool-result", name: "read", result: { type: "content", value: [
+        { type: "text", text: output }, { type: "file", mime: "image/png", uri: "data:image/png;base64,AAAA" },
+      ] } },
+      { type: "tool-result", name: "shell", result: { type: "json", value: { ok: true } } },
+    ] },
+  ] })
+  const calls = encode("read").length + encode(JSON.stringify(input)).length
+  const results = encode(output, { disallowedSpecial: new Set() }).length + 1500
+  const shell = encode('{"ok":true}').length
+  assert.deepEqual(usage.byTool.get("read"), { calls, results })
+  assert.deepEqual(usage.byTool.get("shell"), { calls: 0, results: shell })
+  assert.equal(usage.toolCalls, calls)
+  assert.equal(usage.toolResults, results + shell)
+  assert.equal(usage.total, calls + results + shell)
 })

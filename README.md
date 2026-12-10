@@ -7,6 +7,7 @@ Adds Git worktree attributes to OpenCode’s native model and tool spans, includ
 ```sh
 git clone https://github.com/jacoby6000/opencode-otel-trace-augmenter.git \
   "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/opencode-otel-trace-augmenter"
+npm ci --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/opencode-otel-trace-augmenter"
 ```
 
 OpenCode discovers the plugin in that directory. [Configure native OTLP export](https://opencode.ai/docs/troubleshooting/#export-telemetry) on the background service to send spans to your collector.
@@ -31,6 +32,8 @@ On `SessionStep.attempt`, `opencode.context.estimated_tokens.*` describes the pr
 - `total`: standing overhead plus estimated conversation history and media.
 - `bucket.<category>`: contributions to `total`. Categories include `instructions`, `skills`, `tools` (schemas only), `mcp`, `cm_catalog`, `agents`, `files`, `shell`, `codemode`, `tool_io`, `chat`, `reasoning`, `compaction`, `notices`, and `media`. Empty buckets are omitted. The buckets sum to `total`; `standing` is already included.
 
-These are plugin estimates from the assembled prompt, not billed usage or a copy of OpenCode’s historical context report. Text uses character-length heuristics; media uses type/size estimates. Opaque reasoning, subsequent prompt rewrites, and provider serialization can change the actual count. Only numeric counts are added to the span.
+- `tool_calls` and `tool_results`: subtotals for tool names and arguments, and returned content respectively. Both are already included in `total`. Each `opencode.context.tool_usage` span event reports the same two subtotals for one `gen_ai.tool.name` in the request history. In Tempo, search for `{ event:name = "opencode.context.tool_usage" && event.gen_ai.tool.name = "read" }` and expand the matching events.
+
+Text uses `o200k_base` for every model (a proxy where the model uses a different encoding). Media uses type/size estimates. The counts describe retained request content, not unique outputs or billed usage. Tool definitions are counted separately; prior tool calls and results count again when resent. Code Mode calls are attributed to the outer tool visible in the prompt. Provider framing, serialization, and prompt rewrites can change the actual count.
 
 Verified with OpenCode 2.4.6 and HTTP model calls. The plugin relies on native span names; check captured spans after upgrading OpenCode.

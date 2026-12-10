@@ -1,0 +1,9 @@
+{
+  "name": "opencode-otel-trace-augmenter",
+  "private": true,
+  "type": "module",
+  "exports": "./index.ts",
+  "dependencies": {
+    "gpt-tokenizer": "4.1.2"
+  }
+}
