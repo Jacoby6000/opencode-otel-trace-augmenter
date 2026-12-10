@@ -64,8 +64,10 @@ function afterSetup(input: string): string {
   return ""
 }
 
+const unknownShellBucket = "shell.unknown"
+
 function shellBucket(command: unknown, depth = 0): string {
-  if (typeof command !== "string") return "shell"
+  if (typeof command !== "string") return unknownShellBucket
   let remaining = command
   let head: RegExpExecArray | null
   let path: string
@@ -73,27 +75,27 @@ function shellBucket(command: unknown, depth = 0): string {
     remaining = remaining.trimStart()
     if (remaining.startsWith("#")) {
       const end = remaining.indexOf("\n")
-      if (end < 0) return "shell"
+      if (end < 0) return unknownShellBucket
       remaining = remaining.slice(end + 1)
       continue
     }
     if (/^[A-Za-z_]\w*=/.test(remaining)) {
       literalWord.lastIndex = 0
       literalWord.exec(remaining)
-      if (!/^(?:$|\s|;|&&|\|\|)/.test(remaining.slice(literalWord.lastIndex))) return "shell"
+      if (!/^(?:$|\s|;|&&|\|\|)/.test(remaining.slice(literalWord.lastIndex))) return unknownShellBucket
       remaining = remaining.slice(literalWord.lastIndex).replace(/^[ \t]*(?:&&|\|\||;)/, "")
       continue
     }
     head = /^(?:'([^']+)'|"([^"$`\\]+)"|([^\s;&|<>()'"\\]+))(?=$|[\s;&|<>])/.exec(remaining)
-    if (!head) return "shell"
+    if (!head) return unknownShellBucket
     path = head[1] ?? head[2] ?? head[3]
     if (!setupCommands.has(path)) break
     remaining = afterSetup(remaining.slice(head[0].length))
   }
-  if (!/^[a-zA-Z0-9_./+#-]+$/.test(path)) return "shell"
+  if (!/^[a-zA-Z0-9_./+#-]+$/.test(path)) return unknownShellBucket
   const name = path.split("/").at(-1) ?? ""
-  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(name)) return "shell"
-  if (/^(if|for|while|until|case|function|then|do|else|elif|in|select)$/.test(name)) return "shell"
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,63}$/.test(name)) return unknownShellBucket
+  if (/^(if|for|while|until|case|function|then|do|else|elif|in|select)$/.test(name)) return unknownShellBucket
   if (depth < 3 && /^(bash|sh|dash|zsh|ksh)$/.test(name)) {
     const script = /^[ \t]+-[a-zA-Z]*c[ \t]+(?:'([^']*)'|"([^"$`\\]*)")(?=$|[\s;&|<>])/.exec(remaining.slice(head[0].length))
     if (script) return shellBucket(script[1] ?? script[2], depth + 1)
@@ -202,7 +204,7 @@ export function estimateContext(prompt: Prompt) {
         }
         case "tool-result": {
           let bucket = toolBucket(part.name)
-          if (bucket === "shell") bucket = shellCalls.get(part.id) ?? bucket
+          if (bucket === "shell") bucket = shellCalls.get(part.id) ?? unknownShellBucket
           let resultText = 0
           let media = 0
           if (part.result.type === "content") {

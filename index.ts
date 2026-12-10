@@ -95,7 +95,7 @@ export default Plugin.define({
           for (const [bucket, usage] of estimate.byShell) {
             target.event("opencode.context.tool_usage", target.status.startTime, {
               "gen_ai.tool.name": "shell",
-              ...(bucket === "shell" ? {} : { "opencode.tool.command": bucket.slice("shell.".length) }),
+              "opencode.tool.command": bucket.slice("shell.".length),
               [`${prefix}.tool_calls`]: usage.calls,
               [`${prefix}.tool_results`]: usage.results,
             })
