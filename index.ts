@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/effect"
-import { Effect, Option, type Tracer } from "effect"
+import { Effect, Exit, Option, type Tracer } from "effect"
 import { projectAttributes } from "./git.ts"
 import { estimateContext } from "./context.ts"
 
@@ -13,6 +13,29 @@ export default Plugin.define({
   effect: (ctx) => Effect.gen(function* () {
     const snapshots = new WeakMap<Tracer.Span, Record<string, string>>()
     const estimates = new WeakMap<Tracer.Span, ReturnType<typeof estimateContext>>()
+    type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
+    const titles = new Map<SessionID, { title: string; expires: number }>()
+    const lookupTitle = (sessionID: SessionID) => Effect.gen(function* () {
+      const now = Date.now()
+      const cached = titles.get(sessionID)
+      if (cached && cached.expires > now) return cached.title
+      const result = yield* Effect.exit(ctx.session.get({ sessionID }).pipe(Effect.timeout("500 millis")))
+      const session: unknown = Exit.isSuccess(result) ? result.value : undefined
+      let title: string = sessionID
+      if (session && typeof session === "object") {
+        const value = "data" in session ? session.data : session
+        if (value && typeof value === "object" && "title" in value && typeof value.title === "string") {
+          title = value.title.replace(/\s+/g, " ").trim() || sessionID
+        }
+      }
+      titles.delete(sessionID)
+      titles.set(sessionID, { title, expires: now + 30_000 })
+      if (titles.size > 256) {
+        const oldest = titles.keys().next()
+        if (!oldest.done) titles.delete(oldest.value)
+      }
+      return title
+    })
     // Preparation and attempt are siblings. Their logical step is unique even
     // across concurrent sessions; retries replace its snapshot during preparation.
     yield* ctx.session.hook("context", (prompt) => Effect.gen(function* () {
@@ -30,7 +53,7 @@ export default Plugin.define({
         span = Option.getOrUndefined(span.parent)
       }
     }))
-    const augment = (names: Set<string>) => Effect.gen(function* () {
+    const augment = (names: Set<string>, sessionID?: SessionID) => Effect.gen(function* () {
       const current = yield* Effect.option(Effect.currentSpan)
       let span: Tracer.AnySpan | undefined = Option.getOrUndefined(current)
       const targets: Tracer.Span[] = []
@@ -50,6 +73,11 @@ export default Plugin.define({
         target.attribute("location.directory", directory)
         for (const [key, value] of Object.entries(attributes)) target.attribute(key, value)
         if (target.name === "SessionStep.attempt" && estimate) {
+          if (sessionID) {
+            const title = yield* lookupTitle(sessionID)
+            target.attribute("session.title", title)
+            target.attribute("opencode.session.selector", `${title} [${sessionID}]`)
+          }
           const prefix = "opencode.context.estimated_tokens"
           target.attribute(`${prefix}.standing`, estimate.standing)
           target.attribute(`${prefix}.total`, estimate.total)
@@ -70,9 +98,9 @@ export default Plugin.define({
         snapshots.set(target, attributes)
       }
     })
-    yield* ctx.session.hook("model.request", () => augment(modelSpans))
-    yield* ctx.session.hook("http.request", () => augment(modelSpans))
-    yield* ctx.session.hook("experimental.ws.handshake", () => augment(modelSpans))
+    yield* ctx.session.hook("model.request", (event) => augment(modelSpans, event.sessionID))
+    yield* ctx.session.hook("http.request", (event) => augment(modelSpans, event.sessionID))
+    yield* ctx.session.hook("experimental.ws.handshake", (event) => augment(modelSpans, event.sessionID))
     yield* ctx.tool.hook("execute.before", () => augment(toolSpans))
     yield* ctx.tool.hook("execute.after", () => augment(toolSpans))
   }),
