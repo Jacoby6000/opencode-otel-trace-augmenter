@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Exit, Option, type Tracer } from "effect"
 import { projectAttributes } from "./git.ts"
 import { estimateContext, shellBucket } from "./context.ts"
+import { weeklyFromFrame, weeklyFromHeaders } from "./quota.ts"
 
 // Only annotate session operations, never an enclosing server/request span that
 // might be shared by unrelated work. OpenCode 2.4.x puts usage on the attempt.
@@ -116,6 +117,26 @@ export default Plugin.define({
     yield* ctx.session.hook("model.request", (event) => augment(modelSpans, event.sessionID))
     yield* ctx.session.hook("http.request", (event) => augment(modelSpans, event.sessionID))
     yield* ctx.session.hook("experimental.ws.handshake", (event) => augment(modelSpans, event.sessionID))
+    const recordQuota = (quota: ReturnType<typeof weeklyFromHeaders>) => {
+      if (!quota) return Effect.void
+      return Effect.gen(function* () {
+        let span: Tracer.AnySpan | undefined = Option.getOrUndefined(yield* Effect.option(Effect.currentSpan))
+        while (span?._tag === "Span") {
+          if (span.name === "SessionStep.attempt") {
+            if (span.sampled) span.event("opencode.openai.weekly_quota", BigInt(Date.now()) * 1_000_000n, {
+              "opencode.openai.weekly.remaining_percent": quota.remaining,
+              ...(quota.resetAt !== undefined && { "opencode.openai.weekly.reset_unix_seconds": quota.resetAt }),
+            })
+            break
+          }
+          span = Option.getOrUndefined(span.parent)
+        }
+      })
+    }
+    yield* ctx.session.hook("http.response", event =>
+      event.model.providerID === "openai" ? recordQuota(weeklyFromHeaders(event.response.headers)) : Effect.void)
+    yield* ctx.session.hook("experimental.ws.receive", event =>
+      event.model.providerID === "openai" ? recordQuota(weeklyFromFrame(event.frame)) : Effect.void)
     yield* ctx.tool.hook("execute.before", () => augment(toolSpans))
     yield* ctx.tool.hook("execute.after", (event) =>
       augment(toolSpans, undefined, event.tool === "shell" ? event : undefined))

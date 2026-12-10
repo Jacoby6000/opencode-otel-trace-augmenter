@@ -26,6 +26,17 @@ Missing Git fields are omitted. The folder fallback also applies outside Git rep
 
 ## Context estimates
 
+### OpenAI weekly subscription quota
+
+In Grafana Explore → Tempo, search `{ event:name = "opencode.openai.weekly_quota" }`.
+Each event on `SessionStep.attempt` reports the default Codex account quota from an OpenAI response:
+`opencode.openai.weekly.remaining_percent` and, when available, `opencode.openai.weekly.reset_unix_seconds`.
+Use the newest event's value and timestamp across projects; snapshots are account-wide and must not be summed.
+No observation means unknown. The last observation may be stale after its reset or after activity in another client.
+The plugin reads only 10,080-minute windows from Codex response headers or WebSocket rate-limit events; it does not poll the account.
+
+### Per-request token estimates
+
 On `SessionStep.attempt`, `opencode.context.estimated_tokens.*` describes the primary model request at the context hook:
 
 - `standing`: system text (including skill listings, instructions, and catalog guidance) plus direct tool schemas.
