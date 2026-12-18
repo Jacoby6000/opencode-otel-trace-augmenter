@@ -20,7 +20,7 @@ function tokens(value: string) {
   return count
 }
 
-function instructionBucket(key: string) {
+function instructionBucket(key?: string) {
   switch (key) {
     case "core/skill-guidance": return "skills"
     case "core/mcp-guidance": return "mcp"
@@ -28,6 +28,20 @@ function instructionBucket(key: string) {
     case "core/codemode-agents": return "cm_catalog"
     default: return "instructions"
   }
+}
+
+function fileScope(path: string) {
+  const home = process.env.HOME
+  const config = process.env.XDG_CONFIG_HOME || (home && `${home}/.config`)
+  if ((config && path === `${config}/opencode/AGENTS.md`) ||
+      (home && path === `${home}/.claude/CLAUDE.md`)) return "global"
+  return /\/(AGENTS|CLAUDE)\.md$/.test(path) ? "project" : "unknown"
+}
+
+function instructionScope(key?: string) {
+  if (key === "core/agent" || key === "core/system" || key === "core/system-model" || key?.startsWith("agent/")) return "agent"
+  if (key === "core/date" || key === "core/environment") return "environment"
+  return "unknown"
 }
 
 function toolBucket(name: string) {
@@ -126,6 +140,7 @@ function mediaPartTokens(part: Record<string, unknown>) {
 
 export function estimateContext(prompt: Prompt) {
   const buckets: Record<string, number> = {}
+  const instructions: Record<string, number> = {}
   const byTool = new Map<string, { calls: number; results: number }>()
   const byShell = new Map<string, { calls: number; results: number }>()
   const shellCalls = new Map<string, string>()
@@ -143,9 +158,35 @@ export function estimateContext(prompt: Prompt) {
     add(bucket, tokens(value))
   }
 
-  for (const part of prompt.system) {
+  function detail(scope: string, count: number) {
+    if (count > 0) instructions[scope] = (instructions[scope] ?? 0) + count
+  }
+  function instruction(value: string, key?: string, paths?: unknown) {
+    if (!value) return
+    const bucket = instructionBucket(key)
+    const count = tokens(value)
+    add(bucket, count)
+    if (bucket !== "instructions") return
+    if (key === "core/instructions" || key === "core/cwd-instructions" || Array.isArray(paths)) {
+      const blocks = value.split(/\n\n(?=Instructions from: )/)
+      let remaining = count
+      for (const [i, block] of blocks.entries()) {
+        const path = /^Instructions from: ([^\n]+)/.exec(block)?.[1]?.trim() ??
+          (Array.isArray(paths) && paths.length === blocks.length ? paths[i] : undefined)
+        // Assign separators and tokenizer boundary differences to the last block.
+        const size = i === blocks.length - 1 ? remaining : Math.min(remaining, tokens(block))
+        detail(typeof path === "string" ? fileScope(path) : "unknown", size)
+        remaining -= size
+      }
+    } else detail(instructionScope(key), count)
+  }
+
+  function sourcesOf(part: Prompt["system"][number]) {
     const experimental = part.metadata?.experimental
-    const sources = record(experimental) ? experimental.instructions : undefined
+    return record(experimental) ? experimental.instructions : undefined
+  }
+  for (const [index, part] of prompt.system.entries()) {
+    const sources = sourcesOf(part)
     let cursor = 0
     if (Array.isArray(sources)) {
       for (const source of sources) {
@@ -153,13 +194,15 @@ export function estimateContext(prompt: Prompt) {
         // Earlier hooks may have rewritten this part. Count only text still present.
         const at = part.text.indexOf(source.text, cursor)
         if (at < 0) continue
-        text("instructions", part.text.slice(cursor, at))
-        const bucket = instructionBucket(source.key)
-        text(bucket, source.text)
+        instruction(part.text.slice(cursor, at))
+        instruction(source.text, source.key)
         cursor = at + source.text.length
       }
     }
-    text("instructions", part.text.slice(cursor))
+    // OpenCode puts the untagged agent prompt before the initial instruction list.
+    const base = index === 0 && sources === undefined && prompt.system.length > 1 &&
+      Array.isArray(sourcesOf(prompt.system[1]))
+    instruction(part.text.slice(cursor), base ? "core/system" : undefined)
   }
 
   for (const [name, tool] of Object.entries(prompt.tools)) {
@@ -174,7 +217,8 @@ export function estimateContext(prompt: Prompt) {
           let bucket = "chat"
           if (message.role === "system") {
             const keys = metadata.instructionSources
-            bucket = Array.isArray(keys) && typeof keys[0] === "string" ? instructionBucket(keys[0]) : "instructions"
+            instruction(part.text, Array.isArray(keys) && keys.length === 1 && typeof keys[0] === "string" ? keys[0] : undefined)
+            break
           } else if (part.text.startsWith("<skill_content ")) bucket = "skills"
           else if (part.text.startsWith("<conversation-checkpoint>")) bucket = "compaction"
           else if (part.text.startsWith("\n\nAttached ")) bucket = "files"
@@ -183,7 +227,10 @@ export function estimateContext(prompt: Prompt) {
             bucket = shellBucket(command?.[1])
           } else if (metadata.source === "subagent") bucket = "agents"
           else if (metadata.source === "codemode") bucket = "codemode"
-          else if (metadata.instruction) bucket = "instructions"
+          else if (metadata.instruction) {
+            instruction(part.text, undefined, record(metadata.instruction) ? metadata.instruction.paths : undefined)
+            break
+          }
           else if (metadata.notice || part.text.startsWith("<system-update>")) bucket = "notices"
           text(bucket, part.text)
           break
@@ -228,5 +275,5 @@ export function estimateContext(prompt: Prompt) {
     }
   }
   const total = Object.values(buckets).reduce((sum, n) => sum + n, 0)
-  return { buckets, standing, total, toolCalls, toolResults, byTool, byShell }
+  return { buckets, instructions, standing, total, toolCalls, toolResults, byTool, byShell }
 }

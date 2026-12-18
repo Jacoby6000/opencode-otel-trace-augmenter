@@ -63,6 +63,32 @@ test("standing overhead counts each instruction block and schema once", () => {
   assert.deepEqual(result.buckets, { instructions: 1, skills: encode(skills).length, tools, "shell.unknown": shell })
   assert.equal(result.standing, 1 + encode(skills).length + tools)
   assert.equal(result.total, result.standing + shell)
+  assert.deepEqual(result.instructions, { unknown: 1 })
+})
+
+test("instruction detail reconciles mixed files, base prompt, updates and unmatched text", () => {
+  const config = process.env.XDG_CONFIG_HOME || `${process.env.HOME}/.config`
+  const global = `Instructions from: ${config}/opencode/AGENTS.md\nStyle`
+  const files = `${global}\n\nInstructions from: /repo/AGENTS.md\nBuild`
+  const instructions = [
+    { key: "core/instructions", text: files },
+    { key: "core/date", text: "today" },
+    { key: "core/mcp-guidance", text: "tools" },
+  ]
+  const result = estimateContext({
+    system: [{ text: "base" }, { text: files + "today!tools", metadata: { experimental: { instructions } } }],
+    tools: {},
+    messages: [
+      { role: "system", metadata: { instructionSources: ["core/environment"] }, content: [{ type: "text", text: "linux" }] },
+      { role: "user", metadata: { instruction: { paths: ["/repo/src/AGENTS.md"] } }, content: [{ type: "text", text: "nested" }] },
+    ],
+  })
+  assert.deepEqual(result.instructions, {
+    agent: 1, global: encode(global).length, project: encode(files).length - encode(global).length + encode("nested").length,
+    environment: encode("today").length + encode("linux").length, unknown: 1,
+  })
+  assert.equal(Object.values(result.instructions).reduce((a, b) => a + b), result.buckets.instructions)
+  assert.equal(result.total, result.buckets.instructions + result.buckets.mcp)
 })
 
 test("inline media counts as media, not prompt text", () => {
@@ -71,7 +97,7 @@ test("inline media counts as media, not prompt text", () => {
       type: "media", media: { mediaType: "image/png", source: { type: "base64", data: "1234" } },
     }] }],
   })
-  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 }, toolCalls: 0, toolResults: 0, byTool: new Map(), byShell: new Map() })
+  assert.deepEqual(result, { standing: 0, total: 1500, buckets: { media: 1500 }, instructions: {}, toolCalls: 0, toolResults: 0, byTool: new Map(), byShell: new Map() })
 })
 
 test("per-tool call and mixed result subtotals do not inflate the total", () => {

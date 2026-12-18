@@ -110,6 +110,9 @@ export default Plugin.define({
           for (const [bucket, tokens] of Object.entries(estimate.buckets)) {
             target.attribute(`${prefix}.bucket.${bucket}`, tokens)
           }
+          for (const [scope, tokens] of Object.entries(estimate.instructions)) {
+            target.attribute(`${prefix}.instructions.${scope}`, tokens)
+          }
         }
         snapshots.set(target, attributes)
       }
